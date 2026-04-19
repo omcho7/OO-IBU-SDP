@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from scipy.spatial.distance import cdist
+from scipy.spatial.distance import cdist, euclidean
 import numpy as np
 
 # Page Config
@@ -11,12 +11,15 @@ st.set_page_config(page_title="NBA Archetype Scout 2.0", layout="wide", page_ico
 #Loading data
 @st.cache_data
 def load_data():
-    df = pd.read_csv('NBA_Player_Archetypes_Complete_RAW_ZSCORE.csv')
+    df = pd.read_csv('NBA_Player_Archetypes_Enhanced.csv')
     #PLAYER_NAME as index for easier lookup
     df.set_index('PLAYER_NAME', inplace=True)
     return df
 
 df = load_data()
+
+position_groups = ['Guard', 'Forward', 'Center', 'Forward-Guard', 'Forward-Center']
+
 
 #Define Feature Groups
 RAW_FEATURES = [
@@ -38,6 +41,16 @@ RADAR_FEATURES = [
 # Z-score versions for normalized comparisons
 Z_FEATURES = [f"{f}_Z" for f in RAW_FEATURES]
 RADAR_Z_FEATURES = [f"{f}_Z" for f in RADAR_FEATURES]
+
+# Calculate average Z-score profile for each position
+position_profiles = {}
+for pos in position_groups:
+    if pos in df['TRADITIONAL_POSITION'].unique():
+        pos_df = df[df['TRADITIONAL_POSITION'] == pos]
+        position_profiles[pos] = pos_df[Z_FEATURES].mean().values
+        print(f"✅ Loaded profile for {pos}: {len(pos_df)} players")
+    else:
+        print(f"⚠️ No players found for position: {pos}")
 
 #Archetype Definitions & Groupings
 ARCHETYPE_GROUPS = {
@@ -112,7 +125,7 @@ st.sidebar.title("🏀 NBA Archetype Scout 2.0")
 st.sidebar.markdown("---")
 app_mode = st.sidebar.selectbox(
     "Choose a tool:",
-    ["🔍 Player Search", "🎯 Similarity Finder", "📊 Roster Builder", "📈 Cluster Analysis"]
+    ["🔍 Player Search", "🎯 Similarity Finder", "📊 Roster Builder", "📈 Cluster Analysis", "📊 Feature Importance"]
 )
 
 # Show dataset info in sidebar
@@ -228,6 +241,142 @@ if app_mode == "🔍 Player Search":
         )
         
         st.plotly_chart(fig_radar, use_container_width=True)
+        
+    if 'TRADITIONAL_POSITION' in df.columns:
+        st.markdown("---")
+        st.subheader("📍 Traditional Position Analysis")
+        
+        player_data = df.loc[player]
+        
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            st.metric("Labeled Position", player_data.get('TRADITIONAL_POSITION', 'N/A'))
+        with col2:
+            st.metric("Statistically Closest", player_data.get('closest_position', 'N/A'))
+        with col3:
+            fit = player_data.get('position_fit_score', 0)
+            if pd.notna(fit):
+                st.metric("Position Fit Score", f"{fit:.1%}")
+        
+        # Show mismatch insight
+        if player_data.get('position_mismatch', False):
+            st.info(f"💡 **Insight:** {player} is labeled as a **{player_data['TRADITIONAL_POSITION']}** but statistically fits better as a **{player_data['closest_position']}**. This demonstrates why traditional positions are insufficient for modern NBA analysis.")
+        
+    # ============================================================================
+    # NEW SECTION: Position vs Archetype Comparison
+    # ============================================================================
+
+    st.markdown("---")
+    st.subheader("🎯 Position vs. Archetype: Which Model Fits Better?")
+
+    player_data = df.loc[player]
+    player_archetype = player_data['archetype']
+    player_cluster = int(player_data['cluster'])
+    labeled_position = player_data.get('TRADITIONAL_POSITION', 'Unknown')
+
+    # Get the three profiles for comparison
+    features, player_norm = get_player_radar_data(player, use_z_scores=True)
+    _, archetype_norm = get_cluster_radar_data(player_cluster, use_z_scores=True)
+
+    # Get position average (if available)
+    if labeled_position in position_profiles:
+        position_avg_z = position_profiles[labeled_position]
+        position_norm = [(v + 3) / 6 for v in position_avg_z]
+    else:
+        position_norm = [0.5] * len(features)  # Fallback to league average
+
+    # Clean display names
+    display_features = [f.replace('_Z', '').replace('_', ' ') for f in features]
+
+    # Calculate fit scores for comparison
+    archetype_center = df[df['cluster'] == player_cluster][Z_FEATURES].mean().values
+    dist_to_archetype = euclidean(player_data[Z_FEATURES].values, archetype_center)
+    archetype_fit = 1 / (1 + dist_to_archetype)
+
+    if labeled_position in position_profiles:
+        dist_to_position = euclidean(player_data[Z_FEATURES].values, position_profiles[labeled_position])
+        position_fit = 1 / (1 + dist_to_position)
+    else:
+        position_fit = 0
+
+    # Create comparison radar chart
+    fig_compare = go.Figure()
+
+    # Player profile
+    fig_compare.add_trace(go.Scatterpolar(
+        r=player_norm + [player_norm[0]],
+        theta=display_features + [display_features[0]],
+        fill='toself',
+        name=f"{player}",
+        line_color='teal',
+        line_width=3
+    ))
+
+    # Position average (traditional model)
+    fig_compare.add_trace(go.Scatterpolar(
+        r=position_norm + [position_norm[0]],
+        theta=display_features + [display_features[0]],
+        fill='toself',
+        name=f"'{labeled_position}' Position Average",
+        line_color='gray',
+        line_width=2,
+        opacity=0.5
+    ))
+
+    # Archetype average (your model)
+    fig_compare.add_trace(go.Scatterpolar(
+        r=archetype_norm + [archetype_norm[0]],
+        theta=display_features + [display_features[0]],
+        fill='toself',
+        name=f"'{player_archetype}' Archetype",
+        line_color='orange',
+        line_width=2,
+        opacity=0.6
+    ))
+
+    fig_compare.update_layout(
+        polar=dict(
+            radialaxis=dict(visible=True, range=[0, 1], showticklabels=False)
+        ),
+        showlegend=True,
+        legend=dict(orientation="h", yanchor="bottom", y=-0.3, xanchor="center", x=0.5),
+        height=550,
+        margin=dict(t=50, b=120),
+        title=f"Comparing {player}: Traditional Position vs. Data-Driven Archetype"
+    )
+
+    st.plotly_chart(fig_compare, use_container_width=True)
+
+    # Fit comparison metrics
+    col1, col2 = st.columns(2)
+    with col1:
+        st.metric(
+            f"Fit to '{labeled_position}' Position",
+            f"{position_fit:.1%}",
+            delta=None
+        )
+    with col2:
+        st.metric(
+            f"Fit to '{player_archetype}' Archetype",
+            f"{archetype_fit:.1%}",
+            delta=f"+{(archetype_fit - position_fit) * 100:.1f}% better"
+        )
+
+    # Insight text
+    if archetype_fit > position_fit:
+        st.success(f"""
+        ✅ **Key Finding:** {player} fits **{archetype_fit:.1%}** with the '{player_archetype}' archetype, 
+        compared to only **{position_fit:.1%}** with the traditional '{labeled_position}' position.
+        
+        This **{((archetype_fit - position_fit) * 100):.1f}% improvement** demonstrates that the 15-archetype model 
+        captures {player}'s unique playing style significantly better than the traditional 5-position framework.
+        """)
+    else:
+        st.info(f"""
+        ℹ️ {player} fits reasonably well with the traditional '{labeled_position}' position 
+        ({position_fit:.1%} fit). However, the '{player_archetype}' archetype provides additional 
+        context about their specific role within that position.
+        """)
     
     # Similar players suggestion
     st.markdown("---")
@@ -513,6 +662,154 @@ elif app_mode == "📈 Cluster Analysis":
         for feat, val in bottom_features.items():
             if val < -0.5:
                 st.error(f"**{feat.replace('_Z', '')}**: {val:.2f} σ")
+
+
+    st.title("📊 Feature Selection Justification")
+    
+    st.markdown("""
+    ### How Were the 14 Features Selected?
+    
+    The features used for clustering were selected through a three-stage process:
+    
+    1. **Domain Knowledge**: Initial selection based on established basketball analytics literature
+    2. **Correlation Analysis**: Removal of redundant features (r > 0.90)
+    3. **PCA Contribution**: Retention of features with highest variance contribution    """)
+    
+    # Use Z-scores from your dataframe (already scaled!)
+    X_scaled = df[Z_FEATURES].values
+    
+    from sklearn.decomposition import PCA
+    pca = PCA()
+    pca.fit(X_scaled)
+    
+    feature_importance = np.abs(pca.components_[0])
+    feature_names = RAW_FEATURES
+    
+    importance_df = pd.DataFrame({
+        'Feature': feature_names,
+        'Importance': feature_importance
+    }).sort_values('Importance', ascending=False)
+    
+    # PC2 (Secondary Component) - OPTIONAL
+    feature_importance_pc2 = np.abs(pca.components_[1])
+    importance_df_pc2 = pd.DataFrame({
+        'Feature': RAW_FEATURES,
+        'Importance': feature_importance_pc2
+    }).sort_values('Importance', ascending=False)
+    
+    fig = px.bar(
+        importance_df,
+        x='Importance',
+        y='Feature',
+        orientation='h',
+        title='Feature Importance: Contribution to Primary Variance Dimension',
+        color='Importance',
+        color_continuous_scale='Blues'
+    )
+    fig.update_layout(yaxis={'categoryorder': 'total ascending'})
+    st.plotly_chart(fig, use_container_width=True)
+    
+elif app_mode == "📊 Feature Importance":
+    st.title("📊 Feature Selection Justification")
+    
+    st.markdown("""
+    ### How Were the 14 Features Selected?
+    
+    The features used for clustering were selected through a three-stage process:
+    
+    1. **Domain Knowledge**: Initial selection based on established basketball analytics literature
+    2. **Correlation Analysis**: Removal of redundant features (r > 0.90)
+    3. **PCA Contribution**: Retention of features with highest variance contribution
+    """)
+    
+    # =========================================================================
+    # PCA CALCULATIONS (ADD THIS BEFORE ANY FIGURES)
+    # =========================================================================
+    from sklearn.decomposition import PCA
+    
+    X_scaled = df[Z_FEATURES].values
+    pca = PCA()
+    pca.fit(X_scaled)
+    
+    # PC1 (Primary Component)
+    feature_importance_pc1 = np.abs(pca.components_[0])
+    importance_df_pc1 = pd.DataFrame({
+        'Feature': RAW_FEATURES,
+        'Importance': feature_importance_pc1
+    }).sort_values('Importance', ascending=False)
+    
+    # PC2 (Secondary Component) - OPTIONAL
+    feature_importance_pc2 = np.abs(pca.components_[1])
+    importance_df_pc2 = pd.DataFrame({
+        'Feature': RAW_FEATURES,
+        'Importance': feature_importance_pc2
+    }).sort_values('Importance', ascending=False)
+    
+    # Variance explained
+    explained_variance = pca.explained_variance_ratio_
+    
+    # =========================================================================
+    # NOW CREATE THE FIGURES
+    # =========================================================================
+    
+    st.subheader("PC1: Primary Variance Dimension")
+    st.caption("Captures the 'Interior Big vs. Perimeter Player' spectrum")
+    
+    fig1 = px.bar(
+        importance_df_pc1,
+        x='Importance',
+        y='Feature',
+        orientation='h',
+        color='Importance',
+        color_continuous_scale='Blues'
+    )
+    fig1.update_layout(yaxis={'categoryorder': 'total ascending'})
+    st.plotly_chart(fig1, use_container_width=True)
+    
+    # Optional: Show PC2
+    st.subheader("PC2: Secondary Variance Dimension")
+    st.caption("Typically captures 'Playmaker vs. Scorer' or 'Efficiency vs. Volume'")
+    
+    fig2 = px.bar(
+        importance_df_pc2,
+        x='Importance',
+        y='Feature',
+        orientation='h',
+        color='Importance',
+        color_continuous_scale='Greens'
+    )
+    fig2.update_layout(yaxis={'categoryorder': 'total ascending'})
+    st.plotly_chart(fig2, use_container_width=True)
+    
+    # Show cumulative variance explained
+    st.subheader("Variance Explained by Principal Components")
+    
+    cum_var = np.cumsum(explained_variance)
+    var_df = pd.DataFrame({
+        'PC': [f'PC{i+1}' for i in range(len(explained_variance))],
+        'Individual': explained_variance,
+        'Cumulative': cum_var
+    })
+    
+    fig3 = px.line(var_df, x='PC', y='Cumulative', markers=True,
+                   title='Cumulative Variance Explained')
+    fig3.add_bar(x=var_df['PC'], y=var_df['Individual'], name='Individual')
+    st.plotly_chart(fig3, use_container_width=True)
+    
+    st.markdown(f"""
+    ### Interpretation
+    
+    **PC1 ({explained_variance[0]:.1%} of variance):** The primary dimension separates **Interior Bigs** (high OREB, RIM_ACTIVITY, DREB) from **Perimeter Players** (high F3A_FREQ, AST_VS_USAGE).
+    
+    **PC2 ({explained_variance[1]:.1%} of variance):** The secondary dimension typically separates **Playmakers** from **Pure Scorers**.
+    
+    Together, the first two components explain **{cum_var[1]:.1%}** of total player variance.
+    
+    ### Conclusion
+    
+    No single feature dominates the variance (maximum PC1 loading = {importance_df_pc1['Importance'].max():.2f}). This confirms that player differentiation requires multiple dimensions, validating the use of 14 features for clustering.
+    """)
+    
 
 #Footer
 st.sidebar.markdown("---")
